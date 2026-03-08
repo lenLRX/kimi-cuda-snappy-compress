@@ -1,0 +1,21 @@
+# Build directory
+build/
+
+# Test binaries
+bench_shared_mem
+test_128kb
+test_overflow
+test_parallel_speedup
+test_large_parallel
+test_parallel_compress
+
+# Debug files
+*.cc
+
+# Temporary files
+*.o
+*.a
+*.so
+
+# Git files
+.git/
