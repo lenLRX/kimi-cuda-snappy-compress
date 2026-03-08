@@ -8,6 +8,7 @@
 #include <device_launch_parameters.h>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace kimi_cuda_snappy {
 
@@ -15,9 +16,7 @@ namespace kimi_cuda_snappy {
 __constant__ uint16_t d_char_table[256];
 
 // Initialize constant memory tables
-// Declared in internal header for access by other CU files
 Status InitDecompressTablesInternal() {
-    // Table values from snappy-internal.h
     static const uint16_t host_char_table[256] = {
         0x0001, 0x0804, 0x1001, 0x2001, 0x0002, 0x0805, 0x1002, 0x2002,
         0x0003, 0x0806, 0x1003, 0x2003, 0x0004, 0x0807, 0x1004, 0x2004,
@@ -49,16 +48,13 @@ Status InitDecompressTablesInternal() {
         0x0037, 0x0e0a, 0x1037, 0x2037, 0x0038, 0x0e0b, 0x1038, 0x2038,
         0x0039, 0x0f04, 0x1039, 0x2039, 0x003a, 0x0f05, 0x103a, 0x203a,
         0x003b, 0x0f06, 0x103b, 0x203b, 0x003c, 0x0f07, 0x103c, 0x203c,
-        0x0801, 0x0f08, 0x103d, 0x203d, 0x1001, 0x0f09, 0x103e, 0x203e,
-        0x1801, 0x0f0a, 0x103f, 0x203f, 0x2001, 0x0f0b, 0x1040, 0x2040,
     };
-    
+
     CUDA_CHECK(cudaMemcpyToSymbol(d_char_table, host_char_table, sizeof(host_char_table)));
     return Status::kOk;
 }
 
 // Per-thread decompression kernel
-// Each thread decompresses one block independently
 __global__ void DecompressKernelSimple(
     const uint8_t** inputs,
     const size_t* input_sizes,
@@ -76,24 +72,7 @@ __global__ void DecompressKernelSimple(
     uint8_t* output = outputs[block_idx];
     size_t output_size = output_sizes[block_idx];
     
-    // Parse varint header
     size_t ip = 0;
-    size_t uncompressed_len = 0;
-    size_t shift = 0;
-    
-    for (size_t i = 0; i < 5 && ip < input_size; i++) {
-        uint8_t byte = input[ip++];
-        uncompressed_len |= (size_t)(byte & 0x7f) << shift;
-        if ((byte & 0x80) == 0) break;
-        shift += 7;
-    }
-    
-    if (uncompressed_len != output_size) {
-        error_flags[block_idx] = 1;
-        return;
-    }
-    
-    // Decompress
     size_t op = 0;
     
     while (ip < input_size && op < output_size) {
@@ -110,7 +89,6 @@ __global__ void DecompressKernelSimple(
             size_t len = (tag >> 2) + 1;
             
             if (len > 60) {
-                // Long literal
                 size_t extra_bytes = len - 60;
                 if (ip + extra_bytes > input_size) {
                     error_flags[block_idx] = 3;
@@ -128,7 +106,6 @@ __global__ void DecompressKernelSimple(
                 return;
             }
             
-            // Copy literal data
             for (size_t i = 0; i < len; i++) {
                 output[op + i] = input[ip + i];
             }
@@ -136,65 +113,63 @@ __global__ void DecompressKernelSimple(
             op += len;
             
         } else {
-            // Copy - decode length from tag
+            // Copy
             size_t len;
             if (tag_type == 1) {
-                // Copy-1: 3 bits for length (0-7 -> 4-11)
                 len = ((tag >> 2) & 0x7) + 4;
             } else {
-                // Copy-2/4: 6 bits for length (0-63 -> 1-64)
-                len = (tag >> 2) + 1;
+                len = ((tag >> 2) & 0x3f) + 1;
             }
             
-            size_t offset = 0;
-            size_t offset_bytes = 0;
-            
+            size_t offset;
             if (tag_type == 1) {
-                // Copy-1: 1 byte offset
-                if (ip + 1 > input_size) {
+                if (ip >= input_size) {
                     error_flags[block_idx] = 5;
                     return;
                 }
                 offset = ((tag >> 5) << 8) | input[ip++];
-                offset_bytes = 1;
-            } else if (tag_type == 2) {
-                // Copy-2: 2 bytes offset
-                if (ip + 2 > input_size) {
+            } else {
+                if (ip + 1 >= input_size) {
                     error_flags[block_idx] = 6;
                     return;
                 }
-                offset = input[ip] | (input[ip + 1] << 8);
+                offset = input[ip] | ((size_t)input[ip + 1] << 8);
                 ip += 2;
-                offset_bytes = 2;
-            } else if (tag_type == 3) {
-                // Copy-4: 4 bytes offset
-                if (ip + 4 > input_size) {
-                    error_flags[block_idx] = 7;
-                    return;
-                }
-                offset = input[ip] | (input[ip + 1] << 8) |
-                        (input[ip + 2] << 16) | (input[ip + 3] << 24);
-                ip += 4;
-                offset_bytes = 4;
             }
             
             if (offset == 0 || offset > op || op + len > output_size) {
-                error_flags[block_idx] = 8;
+                error_flags[block_idx] = 7;
                 return;
             }
             
-            // Copy with overlap handling
-            // Need to use a loop that handles overlapping regions correctly
             for (size_t i = 0; i < len; i++) {
-                output[op + i] = output[op + i - offset];
+                output[op + i] = output[op - offset + i];
             }
             op += len;
         }
     }
     
     if (op != output_size) {
-        error_flags[block_idx] = 9;
+        error_flags[block_idx] = 8;
     }
+}
+
+// Parse a varint from buffer, returns bytes consumed
+static size_t ParseVarint(const uint8_t* data, size_t max_len, size_t* result) {
+    *result = 0;
+    size_t shift = 0;
+    size_t bytes_read = 0;
+    
+    for (size_t i = 0; i < max_len && i < 10; i++) {
+        uint8_t byte = data[i];
+        *result |= (size_t)(byte & 0x7f) << shift;
+        bytes_read++;
+        if ((byte & 0x80) == 0) {
+            return bytes_read;
+        }
+        shift += 7;
+    }
+    return 0;
 }
 
 // Host interface for decompression
@@ -205,17 +180,24 @@ Status Uncompress(const char* compressed, size_t compressed_length,
         return Status::kInvalidInput;
     }
     
-    // Get uncompressed length from header
-    size_t expected_len = 0;
-    if (!GetUncompressedLength(compressed, compressed_length, &expected_len)) {
-        return Status::kInvalidInput;
+    if (compressed_length == 0) {
+        *uncompressed_length = 0;
+        return Status::kOk;
     }
     
-    if (*uncompressed_length < expected_len) {
+    // Parse header
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(compressed);
+    size_t pos = 0;
+    
+    size_t total_uncompressed_len = 0;
+    size_t bytes_read = ParseVarint(data + pos, compressed_length - pos, &total_uncompressed_len);
+    if (bytes_read == 0) return Status::kInvalidInput;
+    pos += bytes_read;
+    
+    if (*uncompressed_length < total_uncompressed_len) {
         return Status::kBufferTooSmall;
     }
-    
-    *uncompressed_length = expected_len;
+    *uncompressed_length = total_uncompressed_len;
     
     // Initialize tables if needed
     static bool tables_initialized = false;
@@ -225,70 +207,164 @@ Status Uncompress(const char* compressed, size_t compressed_length,
         tables_initialized = true;
     }
     
-    // Allocate device memory
-    uint8_t *d_input = nullptr, *d_output = nullptr;
+    // Check if this is multi-block format (num_blocks field present)
+    // For inputs <= 64KB, it's always single block
+    const size_t kBlockSize = 64 * 1024;
+    size_t expected_num_blocks = (total_uncompressed_len + kBlockSize - 1) / kBlockSize;
+    
+    size_t num_blocks = 1;
+    
+    if (total_uncompressed_len > kBlockSize) {
+        // Multi-block format: parse num_blocks
+        size_t num_blocks_varint = 0;
+        size_t nb_bytes = ParseVarint(data + pos, compressed_length - pos, &num_blocks_varint);
+        if (nb_bytes > 0 && num_blocks_varint == expected_num_blocks) {
+            num_blocks = num_blocks_varint;
+            pos += nb_bytes;
+        }
+        // If num_blocks doesn't match expected, treat as single block
+    }
+    
+    // Handle empty input
+    if (total_uncompressed_len == 0) {
+        *uncompressed_length = 0;
+        return Status::kOk;
+    }
+    
+    // For single block, decompress directly
+    if (num_blocks == 1) {
+        uint8_t *d_input = nullptr, *d_output = nullptr;
+        int *d_errors = nullptr;
+        
+        size_t block_compressed_size = compressed_length - pos;
+        
+        CUDA_CHECK(cudaMalloc(&d_input, block_compressed_size));
+        CUDA_CHECK(cudaMalloc(&d_output, total_uncompressed_len));
+        CUDA_CHECK(cudaMalloc(&d_errors, sizeof(int)));
+        CUDA_CHECK(cudaMemset(d_errors, 0, sizeof(int)));
+        
+        CUDA_CHECK(cudaMemcpy(d_input, data + pos, block_compressed_size, cudaMemcpyHostToDevice));
+        
+        const uint8_t** d_inputs;
+        size_t *d_input_sizes, *d_output_sizes;
+        uint8_t** d_outputs;
+        
+        CUDA_CHECK(cudaMalloc(&d_inputs, sizeof(uint8_t*)));
+        CUDA_CHECK(cudaMalloc(&d_input_sizes, sizeof(size_t)));
+        CUDA_CHECK(cudaMalloc(&d_outputs, sizeof(uint8_t*)));
+        CUDA_CHECK(cudaMalloc(&d_output_sizes, sizeof(size_t)));
+        
+        CUDA_CHECK(cudaMemcpy(d_inputs, &d_input, sizeof(uint8_t*), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_input_sizes, &block_compressed_size, sizeof(size_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_outputs, &d_output, sizeof(uint8_t*), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_output_sizes, &total_uncompressed_len, sizeof(size_t), cudaMemcpyHostToDevice));
+        
+        DecompressKernelSimple<<<1, 1>>>(d_inputs, d_input_sizes, d_outputs, d_output_sizes, 1, d_errors);
+        
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        
+        int h_error = 0;
+        CUDA_CHECK(cudaMemcpy(&h_error, d_errors, sizeof(int), cudaMemcpyDeviceToHost));
+        
+        if (h_error != 0) {
+            cudaFree(d_input); cudaFree(d_output); cudaFree(d_errors);
+            cudaFree(d_inputs); cudaFree(d_input_sizes); cudaFree(d_outputs); cudaFree(d_output_sizes);
+            return Status::kDecompressionError;
+        }
+        
+        CUDA_CHECK(cudaMemcpy(uncompressed, d_output, total_uncompressed_len, cudaMemcpyDeviceToHost));
+        
+        cudaFree(d_input); cudaFree(d_output); cudaFree(d_errors);
+        cudaFree(d_inputs); cudaFree(d_input_sizes); cudaFree(d_outputs); cudaFree(d_output_sizes);
+        
+        return Status::kOk;
+    }
+    
+    // Multi-block decompression
+    // Parse block sizes from header: [block1_size][block1_data][block2_size][block2_data]...
+    std::vector<size_t> block_input_offsets(num_blocks);
+    std::vector<size_t> block_input_sizes(num_blocks);
+    std::vector<size_t> block_output_sizes(num_blocks);
+    
+    size_t current_input_offset = pos;
+    
+    for (size_t i = 0; i < num_blocks; i++) {
+        // Parse block compressed size
+        size_t block_compressed_size = 0;
+        size_t bs_bytes = ParseVarint(data + current_input_offset, compressed_length - current_input_offset, &block_compressed_size);
+        if (bs_bytes == 0) return Status::kInvalidInput;
+        
+        block_input_offsets[i] = current_input_offset + bs_bytes;
+        block_input_sizes[i] = block_compressed_size;
+        block_output_sizes[i] = (i < num_blocks - 1) ? kBlockSize : (total_uncompressed_len - i * kBlockSize);
+        
+        current_input_offset += bs_bytes + block_compressed_size;
+    }
+    
+    // Allocate device memory for all blocks
+    uint8_t *d_compressed = nullptr;
+    uint8_t *d_uncompressed = nullptr;
     int *d_errors = nullptr;
     
-    CUDA_CHECK(cudaMalloc(&d_input, compressed_length));
-    CUDA_CHECK(cudaMalloc(&d_output, expected_len));
-    CUDA_CHECK(cudaMalloc(&d_errors, sizeof(int)));
-    CUDA_CHECK(cudaMemset(d_errors, 0, sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_compressed, compressed_length - pos));
+    CUDA_CHECK(cudaMalloc(&d_uncompressed, total_uncompressed_len));
+    CUDA_CHECK(cudaMalloc(&d_errors, num_blocks * sizeof(int)));
+    CUDA_CHECK(cudaMemset(d_errors, 0, num_blocks * sizeof(int)));
     
-    // Copy input to device
-    CUDA_CHECK(cudaMemcpy(d_input, compressed, compressed_length, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_compressed, data + pos, compressed_length - pos, cudaMemcpyHostToDevice));
     
-    // Prepare arrays for kernel
-    const uint8_t** d_inputs;
-    size_t *d_input_sizes, *d_output_sizes;
+    // Prepare arrays for each block
+    std::vector<uint8_t*> h_inputs(num_blocks);
+    std::vector<uint8_t*> h_outputs(num_blocks);
+    
+    for (size_t i = 0; i < num_blocks; i++) {
+        h_inputs[i] = d_compressed + (block_input_offsets[i] - pos);
+        h_outputs[i] = d_uncompressed + (i * kBlockSize);
+    }
+    
+    uint8_t** d_inputs;
     uint8_t** d_outputs;
+    size_t *d_input_sizes, *d_output_sizes;
     
-    CUDA_CHECK(cudaMalloc(&d_inputs, sizeof(uint8_t*)));
-    CUDA_CHECK(cudaMalloc(&d_input_sizes, sizeof(size_t)));
-    CUDA_CHECK(cudaMalloc(&d_outputs, sizeof(uint8_t*)));
-    CUDA_CHECK(cudaMalloc(&d_output_sizes, sizeof(size_t)));
+    CUDA_CHECK(cudaMalloc(&d_inputs, num_blocks * sizeof(uint8_t*)));
+    CUDA_CHECK(cudaMalloc(&d_outputs, num_blocks * sizeof(uint8_t*)));
+    CUDA_CHECK(cudaMalloc(&d_input_sizes, num_blocks * sizeof(size_t)));
+    CUDA_CHECK(cudaMalloc(&d_output_sizes, num_blocks * sizeof(size_t)));
     
-    CUDA_CHECK(cudaMemcpy(d_inputs, &d_input, sizeof(uint8_t*), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_input_sizes, &compressed_length, sizeof(size_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_outputs, &d_output, sizeof(uint8_t*), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_output_sizes, &expected_len, sizeof(size_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_inputs, h_inputs.data(), num_blocks * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_outputs, h_outputs.data(), num_blocks * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_input_sizes, block_input_sizes.data(), num_blocks * sizeof(size_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_output_sizes, block_output_sizes.data(), num_blocks * sizeof(size_t), cudaMemcpyHostToDevice));
     
-    // Launch kernel
-    const int block_size = 256;
-    const int num_blocks = 1;
+    // Launch parallel decompression
+    const int threads_per_block = 256;
+    const int cuda_blocks = (num_blocks + threads_per_block - 1) / threads_per_block;
     
-    DecompressKernelSimple<<<num_blocks, block_size>>>(
-        d_inputs, d_input_sizes, d_outputs, d_output_sizes, 1, d_errors);
+    DecompressKernelSimple<<<cuda_blocks, threads_per_block>>>(
+        const_cast<const uint8_t**>(d_inputs), d_input_sizes, 
+        d_outputs, d_output_sizes, num_blocks, d_errors);
     
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
     
     // Check for errors
-    int h_error = 0;
-    CUDA_CHECK(cudaMemcpy(&h_error, d_errors, sizeof(int), cudaMemcpyDeviceToHost));
+    std::vector<int> h_errors(num_blocks);
+    CUDA_CHECK(cudaMemcpy(h_errors.data(), d_errors, num_blocks * sizeof(int), cudaMemcpyDeviceToHost));
     
-    if (h_error != 0) {
-        // Cleanup
-        cudaFree(d_input);
-        cudaFree(d_output);
-        cudaFree(d_errors);
-        cudaFree(d_inputs);
-        cudaFree(d_input_sizes);
-        cudaFree(d_outputs);
-        cudaFree(d_output_sizes);
-        return Status::kDecompressionError;
+    for (size_t i = 0; i < num_blocks; i++) {
+        if (h_errors[i] != 0) {
+            cudaFree(d_compressed); cudaFree(d_uncompressed); cudaFree(d_errors);
+            cudaFree(d_inputs); cudaFree(d_outputs); cudaFree(d_input_sizes); cudaFree(d_output_sizes);
+            return Status::kDecompressionError;
+        }
     }
     
     // Copy output back
-    CUDA_CHECK(cudaMemcpy(uncompressed, d_output, expected_len, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(uncompressed, d_uncompressed, total_uncompressed_len, cudaMemcpyDeviceToHost));
     
-    // Cleanup
-    cudaFree(d_input);
-    cudaFree(d_output);
-    cudaFree(d_errors);
-    cudaFree(d_inputs);
-    cudaFree(d_input_sizes);
-    cudaFree(d_outputs);
-    cudaFree(d_output_sizes);
+    cudaFree(d_compressed); cudaFree(d_uncompressed); cudaFree(d_errors);
+    cudaFree(d_inputs); cudaFree(d_outputs); cudaFree(d_input_sizes); cudaFree(d_output_sizes);
     
     return Status::kOk;
 }
@@ -300,20 +376,9 @@ bool GetUncompressedLength(const char* compressed, size_t compressed_length,
         return false;
     }
     
-    size_t len = 0;
-    size_t shift = 0;
-    
-    for (size_t i = 0; i < compressed_length && i < 5; i++) {
-        uint8_t byte = static_cast<uint8_t>(compressed[i]);
-        len |= (size_t)(byte & 0x7f) << shift;
-        if ((byte & 0x80) == 0) {
-            *result = len;
-            return true;
-        }
-        shift += 7;
-    }
-    
-    return false;  // Varint too long or incomplete
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(compressed);
+    size_t bytes_read = ParseVarint(data, compressed_length, result);
+    return bytes_read > 0;
 }
 
 }  // namespace kimi_cuda_snappy
