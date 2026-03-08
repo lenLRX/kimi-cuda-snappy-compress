@@ -171,9 +171,9 @@ __global__ void CompressKernelSimple(
     output_sizes[block_idx] = op - output;
 }
 
-// Kernel for parallel block compression (no varint header)
-// Each CUDA block processes one input block
-// Uses shared memory for hash table (8KB per block)
+// Warp-level parallel compression kernel
+// One warp (32 threads) cooperates to compress one 64KB block
+// Thread 0 (leader) drives the main loop, other threads help with parallel tasks
 __global__ void CompressBlockKernel(
     const uint8_t** inputs,
     const size_t* input_sizes,
@@ -182,128 +182,124 @@ __global__ void CompressBlockKernel(
     int* error_flags,
     size_t num_blocks) {
     
-    // Shared memory for hash table (4096 entries * 2 bytes = 8KB)
-    // Each CUDA block gets its own shared memory
-    __shared__ uint16_t hash_table[4096];
+    // Each warp processes one 64KB block
+    // Warp ID identifies which block this warp processes
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane_id = threadIdx.x % 32;
     
-    size_t block_idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (block_idx >= num_blocks) return;
+    if (warp_id >= num_blocks) return;
     
-    const uint8_t* input = inputs[block_idx];
-    size_t input_size = input_sizes[block_idx];
-    uint8_t* output = outputs[block_idx];
-    int* error_flag = &error_flags[block_idx];
+    // Shared memory for hash table - one per warp
+    // 4 warps per block max * 8KB = 32KB shared memory
+    __shared__ uint16_t shared_hash_table[4][4096];
+    uint16_t* hash_table = shared_hash_table[warp_id % 4];
     
-    uint8_t* op = output;
+    const uint8_t* input = inputs[warp_id];
+    size_t input_size = input_sizes[warp_id];
+    uint8_t* output = outputs[warp_id];
+    int* error_flag = &error_flags[warp_id];
     
-    // Handle empty input
-    if (input_size == 0) {
-        output_sizes[block_idx] = 0;
-        return;
-    }
-    
-    // For very small inputs (<= 15 bytes), just emit as one literal
-    if (input_size <= 15) {
-        op = EmitLiteral(op, input, input_size);
-        output_sizes[block_idx] = op - output;
-        return;
-    }
-    
-    // Clear hash table in shared memory using all threads cooperatively
-    // 256 threads * 16 entries = 4096 entries
+    // Clear hash table cooperatively (all 32 threads in warp)
     #pragma unroll
-    for (int i = threadIdx.x; i < 4096; i += 256) {
+    for (int i = lane_id; i < 4096; i += 32) {
         hash_table[i] = 0;
     }
-    __syncthreads();
+    // Warp-level sync (no __syncthreads needed within warp)
+    __syncwarp();
     
-    const uint32_t mask = 4095;  // 4096 - 1
-    
-    // Compression state
-    const uint8_t* const input_end = input + input_size;
-    const uint8_t* next_emit = input;
-    
-    // Need at least 15 bytes margin for safe match finding
-    const size_t kInputMargin = 15;
-    const uint8_t* ip_limit = (input_size > kInputMargin) 
-                              ? input + input_size - kInputMargin 
-                              : input + 1;
-    
-    const uint8_t* ip = input + 1;
-    
-    while (ip < ip_limit) {
-        // Load 4 bytes for hashing
-        uint32_t dword = Load32LE(ip);
-        uint32_t hash = HashBytes(dword, mask);
+    // Only lane 0 does the serial compression
+    // Other lanes could help with parallel tasks
+    if (lane_id == 0) {
+        uint8_t* op = output;
         
-        // Look up in hash table (shared memory)
-        uint16_t candidate_offset = hash_table[hash];
-        const uint8_t* candidate = input + candidate_offset;
-        
-        // Store current position
-        hash_table[hash] = static_cast<uint16_t>(ip - input);
-        
-        // Check for 4-byte match
-        // The match must be within the last 64KB (valid offset range for snappy)
-        bool valid_candidate = candidate_offset != 0 && 
-                               candidate_offset < (ip - input) &&
-                               (ip - input - candidate_offset) <= 65535;
-        
-        if (valid_candidate && Load32LE(candidate) == dword) {
-            
-            // Found a match - emit literal first
-            size_t literal_len = ip - next_emit;
-            if (literal_len > 0) {
-                op = EmitLiteral(op, next_emit, literal_len);
-            }
-            
-            // Find full match length
-            const uint8_t* match_start = ip;
-            const uint8_t* candidate_start = candidate;
-            
-            // Extend forward
-            ip += 4;
-            candidate += 4;
-            while (ip < input_end && *candidate == *ip && (ip - match_start) < 64) {
-                ip++;
-                candidate++;
-            }
-            
-            size_t match_len = ip - match_start;
-            size_t offset = match_start - candidate_start;
-            
-            // Emit copy
-            op = EmitCopy(op, offset, match_len);
-            
-            next_emit = ip;
-            
-            // Update hash table for positions we skipped
-            if (ip < ip_limit) {
-                for (int i = 0; i < 4 && ip + i < ip_limit; i++) {
-                    uint32_t h = HashBytes(Load32LE(ip + i), mask);
-                    hash_table[h] = static_cast<uint16_t>((ip + i) - input);
-                }
-            }
-            ip += 4;
-        } else {
-            ip++;
-        }
-        
-        // Check output buffer (max compressed = 32 + input + input/6)
-        size_t max_compressed = 32 + input_size + input_size / 6;
-        if (static_cast<size_t>(op - output) >= max_compressed - 100) {
-            *error_flag = 1;
+        // Handle empty input
+        if (input_size == 0) {
+            output_sizes[warp_id] = 0;
             return;
         }
+        
+        // For very small inputs (<= 15 bytes), just emit as one literal
+        if (input_size <= 15) {
+            op = EmitLiteral(op, input, input_size);
+            output_sizes[warp_id] = op - output;
+            return;
+        }
+        
+        const uint32_t mask = 4095;  // 4096 - 1
+        const uint8_t* const input_end = input + input_size;
+        const uint8_t* next_emit = input;
+        
+        const size_t kInputMargin = 15;
+        const uint8_t* ip_limit = (input_size > kInputMargin) 
+                                  ? input + input_size - kInputMargin 
+                                  : input + 1;
+        
+        const uint8_t* ip = input + 1;
+        
+        while (ip < ip_limit) {
+            uint32_t dword = Load32LE(ip);
+            uint32_t hash = HashBytes(dword, mask);
+            
+            uint16_t candidate_offset = hash_table[hash];
+            const uint8_t* candidate = input + candidate_offset;
+            
+            hash_table[hash] = static_cast<uint16_t>(ip - input);
+            
+            bool valid_candidate = candidate_offset != 0 && 
+                                   candidate_offset < (ip - input) &&
+                                   (ip - input - candidate_offset) <= 65535;
+            
+            if (valid_candidate && Load32LE(candidate) == dword) {
+                // Found match
+                size_t literal_len = ip - next_emit;
+                if (literal_len > 0) {
+                    op = EmitLiteral(op, next_emit, literal_len);
+                }
+                
+                const uint8_t* match_start = ip;
+                const uint8_t* candidate_start = candidate;
+                
+                ip += 4;
+                candidate += 4;
+                while (ip < input_end && *candidate == *ip && (ip - match_start) < 64) {
+                    ip++;
+                    candidate++;
+                }
+                
+                size_t match_len = ip - match_start;
+                size_t offset = match_start - candidate_start;
+                
+                op = EmitCopy(op, offset, match_len);
+                
+                next_emit = ip;
+                
+                if (ip < ip_limit) {
+                    for (int i = 0; i < 4 && ip + i < ip_limit; i++) {
+                        uint32_t h = HashBytes(Load32LE(ip + i), mask);
+                        hash_table[h] = static_cast<uint16_t>((ip + i) - input);
+                    }
+                }
+                ip += 4;
+            } else {
+                ip++;
+            }
+            
+            // Check output buffer
+            size_t max_compressed = 32 + input_size + input_size / 6;
+            if (static_cast<size_t>(op - output) >= max_compressed - 100) {
+                *error_flag = 1;
+                return;
+            }
+        }
+        
+        // Emit remaining bytes
+        if (next_emit < input_end) {
+            size_t remaining_literal = input_end - next_emit;
+            op = EmitLiteral(op, next_emit, remaining_literal);
+        }
+        
+        output_sizes[warp_id] = op - output;
     }
-    
-    // Emit remaining bytes as literal
-    if (next_emit < input_end) {
-        size_t remaining_literal = input_end - next_emit;
-        op = EmitLiteral(op, next_emit, remaining_literal);
-    }
-    
-    output_sizes[block_idx] = op - output;
 }
 
 // Host interface for compression with parallel blocks
@@ -425,9 +421,11 @@ Status Compress(const char* input, size_t input_length,
                           cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemset(d_errors, 0, num_blocks * sizeof(int)));
     
-    // Launch single kernel with multiple blocks
-    const int threads_per_block = 1;  // One thread per block
-    const int cuda_blocks = num_blocks;
+    // Launch kernel with 128 threads per block (4 warps per block)
+    // Each warp processes one 64KB block cooperatively
+    // This gives better occupancy - 4 blocks processed per CUDA block
+    const int threads_per_block = 128;  // 4 warps
+    const int cuda_blocks = (num_blocks + 3) / 4;  // 4 blocks per CUDA block
     
     CompressBlockKernel<<<cuda_blocks, threads_per_block>>>(
         const_cast<const uint8_t**>(d_inputs), d_input_sizes, 
