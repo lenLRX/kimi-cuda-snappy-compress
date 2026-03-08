@@ -184,8 +184,19 @@ __device__ __forceinline__ uint8_t* EmitLiteral(
         }
     }
     
-    // Copy literal data
-    for (size_t i = 0; i < len; i++) {
+    // Copy literal data - use vectorized copy for better performance
+    // Copy 8 bytes at a time for large literals
+    size_t i = 0;
+    if (len >= 8) {
+        // Use 8-byte copies for bulk data
+        for (; i + 8 <= len; i += 8) {
+            uint64_t data = Load64LE(literal + i);
+            memcpy(op, &data, 8);
+            op += 8;
+        }
+    }
+    // Copy remaining bytes
+    for (; i < len; i++) {
         *op++ = literal[i];
     }
     
